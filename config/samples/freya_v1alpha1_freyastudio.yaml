@@ -4,7 +4,20 @@ metadata:
   name: freya
   namespace: freya
 spec:
-  replicas: 1
+  # HA defaults (legacy `replicas` fallback when a per-component field is omitted).
+  replicas: 2
+  apiReplicas: 2
+  uiReplicas: 2
+  mcpReplicas: 2
+  podDisruptionBudget:
+    minAvailable: 1
+  # Operator-owned HPA (optional). When enabled, Deployment replicas are left to the HPA.
+  # autoscaling:
+  #   api:
+  #     enabled: true
+  #     minReplicas: 2
+  #     maxReplicas: 6
+  #     targetCPUUtilizationPercentage: 70
   # MCP Streamable HTTP (default true) → Deployment freya-mcp + Ingress /mcp
   mcpEnabled: true
   # mcpImage:
@@ -40,6 +53,10 @@ spec:
   diffusionWorkerRef: freya-gpu
   storage:
     gallerySize: 20Gi
+    # Default ReadWriteMany — cluster StorageClass must provision RWX (NFS/CephFS/etc).
+    # Omit storageClassName to use the cluster default class (must support RWX for api HA).
+    galleryAccessMode: ReadWriteMany
+    # storageClassName: nfs-client
   ingress:
     enabled: true
     className: nginx

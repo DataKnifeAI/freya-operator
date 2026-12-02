@@ -1,25 +1,33 @@
-//! Reconcile FreyaStudio → API/UI/MCP Deployments, Services, gallery PVC, optional Ingress.
+//! Reconcile FreyaStudio → API/UI/MCP Deployments, Services, gallery PVC, PDBs, HPAs, Ingress.
 
 use crate::reconcile::{
     default_api_image, default_mcp_image, default_ui_image, LABEL_COMPONENT, LABEL_INSTANCE,
     LABEL_MANAGED, LABEL_NAME, MANAGED_BY,
 };
 use crate::Ctx;
-use freya_crd::{FreyaDiffusionWorker, FreyaStudio, WorkerPlacement};
+use freya_crd::{
+    ComponentAutoscalingSpec, FreyaDiffusionWorker, FreyaStudio, WorkerPlacement,
+};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
+use k8s_openapi::api::autoscaling::v2::{
+    CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, MetricSpec,
+    MetricTarget, ResourceMetricSource,
+};
 use k8s_openapi::api::core::v1::{
     Container, ContainerPort, EnvVar, EnvVarSource, PersistentVolumeClaim,
     PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PodSpec, PodTemplateSpec,
-    SecretKeySelector, Service, ServiceAccount, ServicePort, ServiceSpec, Volume, VolumeMount,
+    ResourceRequirements, SecretKeySelector, Service, ServiceAccount, ServicePort, ServiceSpec,
+    Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{
     HTTPIngressPath, HTTPIngressRuleValue, Ingress, IngressBackend, IngressRule,
     IngressServiceBackend, IngressSpec, IngressTLS, ServiceBackendPort,
 };
+use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::api::rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::api::{Patch, PatchParams};
+use kube::api::{DeleteParams, Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::{Api, Resource, ResourceExt};
 use std::collections::BTreeMap;
@@ -36,18 +44,95 @@ pub async fn reconcile(studio: Arc<FreyaStudio>, ctx: Arc<Ctx>) -> Result<Action
     let creds =
         crate::reconcile::credentials::ensure_studio_credentials(&ctx, &ns, &studio, &owner)
             .await?;
-    ensure_gallery_pvc(&ctx, &ns, &name, &studio, &owner).await?;
+    let gallery = ensure_gallery_pvc(&ctx, &ns, &name, &studio, &owner).await?;
     ensure_api_token_sync_rbac(&ctx, &ns, &name, &studio, &owner, creds.api_token.as_ref()).await?;
-    ensure_api_deployment(&ctx, &ns, &name, &studio, &owner, &creds).await?;
-    ensure_ui_deployment(&ctx, &ns, &name, &studio, &owner).await?;
+
+    // HPA before Deployments so we never SSA-omit replicas until the HPA exists.
+    let api_hpa_ready = sync_component_hpa(
+        &ctx,
+        &ns,
+        &name,
+        "api",
+        studio.spec.resolved_api_replicas(),
+        &studio.spec.autoscaling.api,
+        &owner,
+    )
+    .await?;
+    let ui_hpa_ready = sync_component_hpa(
+        &ctx,
+        &ns,
+        &name,
+        "ui",
+        studio.spec.resolved_ui_replicas(),
+        &studio.spec.autoscaling.ui,
+        &owner,
+    )
+    .await?;
+
+    ensure_api_deployment(&ctx, &ns, &name, &studio, &owner, &creds, api_hpa_ready).await?;
+    ensure_ui_deployment(&ctx, &ns, &name, &studio, &owner, ui_hpa_ready).await?;
     ensure_service(&ctx, &ns, &name, "api", 8080, &owner).await?;
     ensure_service(&ctx, &ns, &name, "ui", 80, &owner).await?;
+    ensure_component_pdb(
+        &ctx,
+        &ns,
+        &name,
+        "api",
+        studio.spec.resolved_api_replicas(),
+        &studio.spec.autoscaling.api,
+        &studio.spec.pod_disruption_budget,
+        &owner,
+    )
+    .await?;
+    ensure_component_pdb(
+        &ctx,
+        &ns,
+        &name,
+        "ui",
+        studio.spec.resolved_ui_replicas(),
+        &studio.spec.autoscaling.ui,
+        &studio.spec.pod_disruption_budget,
+        &owner,
+    )
+    .await?;
 
     let mcp_endpoint = if studio.spec.mcp_enabled {
-        ensure_mcp_deployment(&ctx, &ns, &name, &studio, &owner, creds.api_token.as_ref()).await?;
+        let mcp_hpa_ready = sync_component_hpa(
+            &ctx,
+            &ns,
+            &name,
+            "mcp",
+            studio.spec.resolved_mcp_replicas(),
+            &studio.spec.autoscaling.mcp,
+            &owner,
+        )
+        .await?;
+        ensure_mcp_deployment(
+            &ctx,
+            &ns,
+            &name,
+            &studio,
+            &owner,
+            creds.api_token.as_ref(),
+            mcp_hpa_ready,
+        )
+        .await?;
         ensure_service(&ctx, &ns, &name, "mcp", 8090, &owner).await?;
+        ensure_component_pdb(
+            &ctx,
+            &ns,
+            &name,
+            "mcp",
+            studio.spec.resolved_mcp_replicas(),
+            &studio.spec.autoscaling.mcp,
+            &studio.spec.pod_disruption_budget,
+            &owner,
+        )
+        .await?;
         Some(format!("http://{name}-mcp.{ns}.svc.cluster.local:8090/mcp"))
     } else {
+        delete_named::<HorizontalPodAutoscaler>(&ctx, &ns, &format!("{name}-mcp")).await?;
+        delete_named::<PodDisruptionBudget>(&ctx, &ns, &format!("{name}-mcp")).await?;
         None
     };
 
@@ -72,6 +157,7 @@ pub async fn reconcile(studio: Arc<FreyaStudio>, ctx: Arc<Ctx>) -> Result<Action
         &ui_svc,
         mcp_endpoint.as_deref(),
         &creds,
+        &gallery,
     )
     .await?;
 
@@ -142,14 +228,60 @@ fn labels(instance: &str, component: &str) -> BTreeMap<String, String> {
     ])
 }
 
+struct GalleryPvcState {
+    live_access_mode: String,
+    migrate_message: Option<String>,
+}
+
 async fn ensure_gallery_pvc(
     ctx: &Ctx,
     ns: &str,
     name: &str,
     studio: &FreyaStudio,
     owner: &OwnerReference,
-) -> Result<(), Error> {
+) -> Result<GalleryPvcState, Error> {
+    let desired_mode = studio.spec.gallery_access_mode().to_string();
     let pvc_name = format!("{name}-gallery");
+    let api: Api<PersistentVolumeClaim> = Api::namespaced(ctx.client.clone(), ns);
+
+    let existing = match api.get(&pvc_name).await {
+        Ok(pvc) => Some(pvc),
+        Err(kube::Error::Api(err)) if err.code == 404 => None,
+        Err(e) => return Err(Error::Kube(e)),
+    };
+
+    // accessModes are immutable — preserve live mode; apply desired only on create.
+    let (apply_mode, migrate_message) = if let Some(ref live) = existing {
+        let live_mode = live
+            .spec
+            .as_ref()
+            .and_then(|s| s.access_modes.as_ref())
+            .and_then(|m| m.first())
+            .cloned()
+            .unwrap_or_else(|| "ReadWriteOnce".into());
+        let migrate = if live_mode != desired_mode {
+            Some(format!(
+                "gallery PVC accessMode is {live_mode} (immutable); desired {desired_mode}. Replace/migrate the PVC before api HA on shared storage."
+            ))
+        } else {
+            None
+        };
+        (live_mode, migrate)
+    } else {
+        (desired_mode.clone(), None)
+    };
+
+    if studio.spec.requires_shared_gallery() && apply_mode != "ReadWriteMany" {
+        return Err(Error::GalleryAccessMode {
+            access_mode: apply_mode,
+            api_replicas: studio.spec.api_scale_ceiling(),
+        });
+    }
+
+    if let Some(ref msg) = migrate_message {
+        warn!(studio = %name, %msg, "gallery PVC migrate required");
+    }
+
     let pvc = PersistentVolumeClaim {
         metadata: ObjectMeta {
             name: Some(pvc_name.clone()),
@@ -159,7 +291,7 @@ async fn ensure_gallery_pvc(
             ..Default::default()
         },
         spec: Some(PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".into()]),
+            access_modes: Some(vec![apply_mode.clone()]),
             resources: Some(k8s_openapi::api::core::v1::VolumeResourceRequirements {
                 requests: Some(BTreeMap::from([(
                     "storage".into(),
@@ -175,7 +307,6 @@ async fn ensure_gallery_pvc(
         ..Default::default()
     };
 
-    let api: Api<PersistentVolumeClaim> = Api::namespaced(ctx.client.clone(), ns);
     api.patch(
         &pvc_name,
         &PatchParams::apply(MANAGED_BY).force(),
@@ -183,7 +314,11 @@ async fn ensure_gallery_pvc(
     )
     .await
     .map_err(Error::Kube)?;
-    Ok(())
+
+    Ok(GalleryPvcState {
+        live_access_mode: apply_mode,
+        migrate_message,
+    })
 }
 
 fn image_parts(
@@ -228,6 +363,7 @@ async fn ensure_api_deployment(
     studio: &FreyaStudio,
     owner: &OwnerReference,
     creds: &crate::reconcile::credentials::StudioCredentials,
+    hpa_ready: bool,
 ) -> Result<(), Error> {
     let (repo, tag, pull) = image_parts(&studio.spec.api_image, default_api_image());
     let image = format!("{repo}:{tag}");
@@ -377,6 +513,12 @@ async fn ensure_api_deployment(
         }
     }
 
+    let replicas = deployment_replicas(
+        studio.spec.resolved_api_replicas(),
+        &studio.spec.autoscaling.api,
+        hpa_ready,
+    );
+    let resources = hpa_container_resources(&studio.spec.autoscaling.api, "api");
     let dep = Deployment {
         metadata: ObjectMeta {
             name: Some(dep_name.clone()),
@@ -386,7 +528,7 @@ async fn ensure_api_deployment(
             ..Default::default()
         },
         spec: Some(DeploymentSpec {
-            replicas: Some(studio.spec.replicas),
+            replicas,
             selector: LabelSelector {
                 match_labels: Some(labels(name, "api")),
                 ..Default::default()
@@ -408,6 +550,7 @@ async fn ensure_api_deployment(
                             ..Default::default()
                         }]),
                         env: Some(env),
+                        resources,
                         volume_mounts: Some(vec![VolumeMount {
                             name: "gallery".into(),
                             mount_path: "/data/gallery".into(),
@@ -543,11 +686,18 @@ async fn ensure_ui_deployment(
     name: &str,
     studio: &FreyaStudio,
     owner: &OwnerReference,
+    hpa_ready: bool,
 ) -> Result<(), Error> {
     let (repo, tag, pull) = image_parts(&studio.spec.ui_image, default_ui_image());
     let image = format!("{repo}:{tag}");
     let dep_name = format!("{name}-ui");
 
+    let replicas = deployment_replicas(
+        studio.spec.resolved_ui_replicas(),
+        &studio.spec.autoscaling.ui,
+        hpa_ready,
+    );
+    let resources = hpa_container_resources(&studio.spec.autoscaling.ui, "ui");
     let dep = Deployment {
         metadata: ObjectMeta {
             name: Some(dep_name.clone()),
@@ -557,7 +707,7 @@ async fn ensure_ui_deployment(
             ..Default::default()
         },
         spec: Some(DeploymentSpec {
-            replicas: Some(studio.spec.replicas),
+            replicas,
             selector: LabelSelector {
                 match_labels: Some(labels(name, "ui")),
                 ..Default::default()
@@ -583,6 +733,7 @@ async fn ensure_ui_deployment(
                             value: Some(format!("http://{name}-api:8080")),
                             ..Default::default()
                         }]),
+                        resources,
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -612,6 +763,7 @@ async fn ensure_mcp_deployment(
     studio: &FreyaStudio,
     owner: &OwnerReference,
     api_tok: Option<&freya_crd::SecretKeyRef>,
+    hpa_ready: bool,
 ) -> Result<(), Error> {
     let (repo, tag, pull) = image_parts(&studio.spec.mcp_image, default_mcp_image());
     let image = format!("{repo}:{tag}");
@@ -639,6 +791,12 @@ async fn ensure_mcp_deployment(
         env.push(secret_env("FREYA_API_TOKEN", api_tok, false));
     }
 
+    let replicas = deployment_replicas(
+        studio.spec.resolved_mcp_replicas(),
+        &studio.spec.autoscaling.mcp,
+        hpa_ready,
+    );
+    let resources = hpa_container_resources(&studio.spec.autoscaling.mcp, "mcp");
     let dep = Deployment {
         metadata: ObjectMeta {
             name: Some(dep_name.clone()),
@@ -648,7 +806,7 @@ async fn ensure_mcp_deployment(
             ..Default::default()
         },
         spec: Some(DeploymentSpec {
-            replicas: Some(studio.spec.replicas),
+            replicas,
             selector: LabelSelector {
                 match_labels: Some(labels(name, "mcp")),
                 ..Default::default()
@@ -669,6 +827,7 @@ async fn ensure_mcp_deployment(
                             ..Default::default()
                         }]),
                         env: Some(env),
+                        resources,
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -848,6 +1007,259 @@ async fn ensure_ingress(
     Ok(())
 }
 
+/// HPA handoff: keep Deployment replicas at min until the HPA object exists, then omit
+/// so the scale subresource stays HPA-owned (avoids SSA dropping replicas to default 1).
+fn deployment_replicas(
+    fixed: i32,
+    hpa: &ComponentAutoscalingSpec,
+    hpa_ready: bool,
+) -> Option<i32> {
+    if hpa.enabled {
+        if hpa_ready {
+            None
+        } else {
+            Some(hpa_bounds(fixed, hpa).0)
+        }
+    } else {
+        Some(fixed.max(1))
+    }
+}
+
+fn hpa_bounds(fixed: i32, hpa: &ComponentAutoscalingSpec) -> (i32, i32) {
+    let min = hpa.min_replicas.unwrap_or(fixed).max(1);
+    let max = hpa
+        .max_replicas
+        .unwrap_or_else(|| (min * 2).max(min + 2))
+        .max(min);
+    (min, max)
+}
+
+fn pdb_desired_replicas(fixed: i32, hpa: &ComponentAutoscalingSpec) -> i32 {
+    if hpa.enabled {
+        hpa_bounds(fixed, hpa).0
+    } else {
+        fixed.max(1)
+    }
+}
+
+/// CPU requests required for HPA Utilization metrics. Applied only when HPA is enabled.
+fn hpa_container_resources(
+    hpa: &ComponentAutoscalingSpec,
+    component: &str,
+) -> Option<ResourceRequirements> {
+    if !hpa.enabled {
+        return None;
+    }
+    let (cpu, memory) = match component {
+        "api" => ("250m", "256Mi"),
+        "ui" => ("100m", "128Mi"),
+        "mcp" => ("100m", "128Mi"),
+        _ => ("100m", "128Mi"),
+    };
+    Some(ResourceRequirements {
+        requests: Some(BTreeMap::from([
+            (
+                "cpu".into(),
+                k8s_openapi::apimachinery::pkg::api::resource::Quantity(cpu.into()),
+            ),
+            (
+                "memory".into(),
+                k8s_openapi::apimachinery::pkg::api::resource::Quantity(memory.into()),
+            ),
+        ])),
+        ..Default::default()
+    })
+}
+
+async fn resource_exists<K>(ctx: &Ctx, ns: &str, name: &str) -> Result<bool, Error>
+where
+    K: Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+    K: kube::Resource<Scope = kube::core::NamespaceResourceScope>,
+    <K as kube::Resource>::DynamicType: Default,
+{
+    let api: Api<K> = Api::namespaced(ctx.client.clone(), ns);
+    match api.get(name).await {
+        Ok(_) => Ok(true),
+        Err(kube::Error::Api(err)) if err.code == 404 => Ok(false),
+        Err(e) => Err(Error::Kube(e)),
+    }
+}
+
+/// Ensure or delete the component HPA.
+/// Returns true only when HPA was **already** present before this reconcile, so the
+/// Deployment can safely omit `replicas` (HPA owns scale). On first enable we create
+/// the HPA but keep Deployment replicas at min for this pass.
+async fn sync_component_hpa(
+    ctx: &Ctx,
+    ns: &str,
+    instance: &str,
+    component: &str,
+    fixed_replicas: i32,
+    hpa_spec: &ComponentAutoscalingSpec,
+    owner: &OwnerReference,
+) -> Result<bool, Error> {
+    let dep_name = format!("{instance}-{component}");
+    if hpa_spec.enabled {
+        let existed = resource_exists::<HorizontalPodAutoscaler>(ctx, ns, &dep_name).await?;
+        ensure_hpa(
+            ctx,
+            ns,
+            &dep_name,
+            component,
+            instance,
+            fixed_replicas,
+            hpa_spec,
+            owner,
+        )
+        .await?;
+        Ok(existed)
+    } else {
+        delete_named::<HorizontalPodAutoscaler>(ctx, ns, &dep_name).await?;
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_component_pdb(
+    ctx: &Ctx,
+    ns: &str,
+    instance: &str,
+    component: &str,
+    fixed_replicas: i32,
+    hpa_spec: &ComponentAutoscalingSpec,
+    pdb_spec: &freya_crd::StudioPodDisruptionBudgetSpec,
+    owner: &OwnerReference,
+) -> Result<(), Error> {
+    let dep_name = format!("{instance}-{component}");
+    let desired = pdb_desired_replicas(fixed_replicas, hpa_spec);
+    if desired >= 2 {
+        ensure_pdb(
+            ctx,
+            ns,
+            &dep_name,
+            component,
+            instance,
+            pdb_spec.min_available.max(1),
+            owner,
+        )
+        .await?;
+    } else {
+        delete_named::<PodDisruptionBudget>(ctx, ns, &dep_name).await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_hpa(
+    ctx: &Ctx,
+    ns: &str,
+    name: &str,
+    component: &str,
+    instance: &str,
+    fixed_replicas: i32,
+    hpa_spec: &ComponentAutoscalingSpec,
+    owner: &OwnerReference,
+) -> Result<(), Error> {
+    let (min, max) = hpa_bounds(fixed_replicas, hpa_spec);
+    let cpu = hpa_spec
+        .target_cpu_utilization_percentage
+        .unwrap_or(70)
+        .clamp(1, 100);
+    let hpa = HorizontalPodAutoscaler {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(ns.to_string()),
+            labels: Some(labels(instance, component)),
+            owner_references: Some(vec![owner.clone()]),
+            ..Default::default()
+        },
+        spec: Some(HorizontalPodAutoscalerSpec {
+            scale_target_ref: CrossVersionObjectReference {
+                api_version: Some("apps/v1".into()),
+                kind: "Deployment".into(),
+                name: name.to_string(),
+            },
+            min_replicas: Some(min),
+            max_replicas: max,
+            metrics: Some(vec![MetricSpec {
+                type_: "Resource".into(),
+                resource: Some(ResourceMetricSource {
+                    name: "cpu".into(),
+                    target: MetricTarget {
+                        type_: "Utilization".into(),
+                        average_utilization: Some(cpu),
+                        ..Default::default()
+                    },
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let api: Api<HorizontalPodAutoscaler> = Api::namespaced(ctx.client.clone(), ns);
+    api.patch(
+        name,
+        &PatchParams::apply(MANAGED_BY).force(),
+        &Patch::Apply(&hpa),
+    )
+    .await
+    .map_err(Error::Kube)?;
+    Ok(())
+}
+
+async fn ensure_pdb(
+    ctx: &Ctx,
+    ns: &str,
+    name: &str,
+    component: &str,
+    instance: &str,
+    min_available: i32,
+    owner: &OwnerReference,
+) -> Result<(), Error> {
+    let pdb = PodDisruptionBudget {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(ns.to_string()),
+            labels: Some(labels(instance, component)),
+            owner_references: Some(vec![owner.clone()]),
+            ..Default::default()
+        },
+        spec: Some(PodDisruptionBudgetSpec {
+            min_available: Some(IntOrString::Int(min_available)),
+            selector: Some(LabelSelector {
+                match_labels: Some(labels(instance, component)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let api: Api<PodDisruptionBudget> = Api::namespaced(ctx.client.clone(), ns);
+    api.patch(
+        name,
+        &PatchParams::apply(MANAGED_BY).force(),
+        &Patch::Apply(&pdb),
+    )
+    .await
+    .map_err(Error::Kube)?;
+    Ok(())
+}
+
+async fn delete_named<K>(ctx: &Ctx, ns: &str, name: &str) -> Result<(), Error>
+where
+    K: Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+    K: kube::Resource<Scope = kube::core::NamespaceResourceScope>,
+    <K as kube::Resource>::DynamicType: Default,
+{
+    let api: Api<K> = Api::namespaced(ctx.client.clone(), ns);
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
+        Err(e) => Err(Error::Kube(e)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn patch_status(
     ctx: &Ctx,
@@ -858,6 +1270,7 @@ async fn patch_status(
     ui_endpoint: &str,
     mcp_endpoint: Option<&str>,
     creds: &crate::reconcile::credentials::StudioCredentials,
+    gallery: &GalleryPvcState,
 ) -> Result<(), Error> {
     let api: Api<FreyaStudio> = Api::namespaced(ctx.client.clone(), ns);
     let mut status_body = serde_json::json!({
@@ -865,6 +1278,7 @@ async fn patch_status(
         "apiEndpoint": api_endpoint,
         "uiEndpoint": ui_endpoint,
         "adminCredentialsGenerated": creds.admin_generated,
+        "galleryAccessMode": gallery.live_access_mode,
     });
     if let Some(mcp) = mcp_endpoint {
         status_body["mcpEndpoint"] = serde_json::Value::String(mcp.to_string());
@@ -880,6 +1294,11 @@ async fn patch_status(
         status_body["apiTokenSecretName"] = serde_json::Value::String(tok.name.clone());
     } else {
         status_body["apiTokenSecretName"] = serde_json::Value::Null;
+    }
+    if let Some(ref msg) = gallery.migrate_message {
+        status_body["galleryMigrateMessage"] = serde_json::Value::String(msg.clone());
+    } else {
+        status_body["galleryMigrateMessage"] = serde_json::Value::Null;
     }
     let status = serde_json::json!({ "status": status_body });
     api.patch_status(name, &PatchParams::default(), &Patch::Merge(&status))
@@ -901,6 +1320,13 @@ pub enum Error {
     OwnerRef,
     #[error("diffusion worker missing externalEndpoint")]
     MissingWorkerEndpoint,
+    #[error(
+        "gallery accessMode {access_mode} cannot back api scale ceiling {api_replicas}; migrate PVC to ReadWriteMany or keep api at 1 (and HPA maxReplicas ≤ 1)"
+    )]
+    GalleryAccessMode {
+        access_mode: String,
+        api_replicas: i32,
+    },
     #[error("kube: {0}")]
     Kube(#[from] kube::Error),
 }

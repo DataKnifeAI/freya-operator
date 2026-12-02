@@ -149,10 +149,18 @@ pub struct StorageSpec {
     pub gallery_size: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_class_name: Option<String>,
+    /// PVC access mode for the gallery volume. Default `ReadWriteMany` so api can scale.
+    /// Existing RWO claims cannot change mode in place — replace/migrate the PVC first.
+    #[serde(default = "default_gallery_access_mode")]
+    pub gallery_access_mode: String,
 }
 
 fn default_gallery_size() -> String {
     "20Gi".into()
+}
+
+fn default_gallery_access_mode() -> String {
+    "ReadWriteMany".into()
 }
 
 impl Default for StorageSpec {
@@ -160,8 +168,59 @@ impl Default for StorageSpec {
         Self {
             gallery_size: default_gallery_size(),
             storage_class_name: None,
+            gallery_access_mode: default_gallery_access_mode(),
         }
     }
+}
+
+/// Studio PDB settings. Budgets are auto-created when a component’s desired replicas ≥ 2.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioPodDisruptionBudgetSpec {
+    /// Minimum available pods during voluntary disruption. Default 1.
+    #[serde(default = "default_pdb_min_available")]
+    pub min_available: i32,
+}
+
+fn default_pdb_min_available() -> i32 {
+    1
+}
+
+impl Default for StudioPodDisruptionBudgetSpec {
+    fn default() -> Self {
+        Self {
+            min_available: default_pdb_min_available(),
+        }
+    }
+}
+
+/// Per-component HorizontalPodAutoscaler owned by the operator.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentAutoscalingSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Defaults to the component’s resolved replica count when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_replicas: Option<i32>,
+    /// Defaults to `max(minReplicas * 2, minReplicas + 2)` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_replicas: Option<i32>,
+    /// Target average CPU utilization (%). Default 70.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cpu_utilization_percentage: Option<i32>,
+}
+
+/// Operator-owned autoscaling for Studio Deployments.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoscalingSpec {
+    #[serde(default)]
+    pub api: ComponentAutoscalingSpec,
+    #[serde(default)]
+    pub ui: ComponentAutoscalingSpec,
+    #[serde(default)]
+    pub mcp: ComponentAutoscalingSpec,
 }
 
 /// Optional Civitai credentials for automated model/LoRA installs (never inline the key).
@@ -234,8 +293,77 @@ pub struct FreyaStudioSpec {
     /// Used when `generateAdminSecrets` is false, or as the target name when generating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_credentials_secret_ref: Option<LocalObjectRef>,
+    /// Legacy shared replica count. Used when a per-component field is omitted. Default 2 (HA).
     #[serde(default = "default_replicas")]
     pub replicas: i32,
+    /// API Deployment replicas. Omit to fall back to `replicas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_replicas: Option<i32>,
+    /// UI Deployment replicas. Omit to fall back to `replicas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_replicas: Option<i32>,
+    /// MCP Deployment replicas (when `mcpEnabled`). Omit to fall back to `replicas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_replicas: Option<i32>,
+    /// PDB knobs. Budgets are auto-enabled when a component’s desired replicas ≥ 2.
+    #[serde(default)]
+    pub pod_disruption_budget: StudioPodDisruptionBudgetSpec,
+    /// Operator-owned HorizontalPodAutoscalers for api / ui / mcp.
+    #[serde(default)]
+    pub autoscaling: AutoscalingSpec,
+}
+
+impl FreyaStudioSpec {
+    /// Resolve component replicas: per-component override → legacy `replicas` → at least 1.
+    pub fn resolve_replicas(&self, specific: Option<i32>) -> i32 {
+        specific.unwrap_or(self.replicas).max(1)
+    }
+
+    pub fn resolved_api_replicas(&self) -> i32 {
+        self.resolve_replicas(self.api_replicas)
+    }
+
+    pub fn resolved_ui_replicas(&self) -> i32 {
+        self.resolve_replicas(self.ui_replicas)
+    }
+
+    pub fn resolved_mcp_replicas(&self) -> i32 {
+        self.resolve_replicas(self.mcp_replicas)
+    }
+
+    pub fn gallery_access_mode(&self) -> &str {
+        let mode = self.storage.gallery_access_mode.trim();
+        if mode.is_empty() {
+            "ReadWriteMany"
+        } else {
+            mode
+        }
+    }
+
+    /// Upper bound of api pod count the operator may schedule (HPA max when enabled).
+    pub fn api_scale_ceiling(&self) -> i32 {
+        let fixed = self.resolved_api_replicas();
+        if self.autoscaling.api.enabled {
+            let min = self
+                .autoscaling
+                .api
+                .min_replicas
+                .unwrap_or(fixed)
+                .max(1);
+            self.autoscaling
+                .api
+                .max_replicas
+                .unwrap_or_else(|| (min * 2).max(min + 2))
+                .max(min)
+        } else {
+            fixed
+        }
+    }
+
+    /// True when more than one api pod may run — gallery must be shareable (RWX).
+    pub fn requires_shared_gallery(&self) -> bool {
+        self.api_scale_ceiling() > 1
+    }
 }
 
 /// Namespaced Secret reference (name only) — mirrors game-operator `credentialsSecretRef`.
@@ -261,7 +389,7 @@ fn default_mcp_enabled() -> bool {
 }
 
 fn default_replicas() -> i32 {
-    1
+    2
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
@@ -285,6 +413,13 @@ pub struct FreyaStudioStatus {
     /// Secret holding the machine API bearer (`token` key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token_secret_name: Option<String>,
+    /// Live gallery PVC access mode (immutable once created).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_access_mode: Option<String>,
+    /// Set when desired `spec.storage.galleryAccessMode` differs from the live PVC
+    /// (e.g. migrate RWO → RWX before api HA). Cleared when they match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_migrate_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
 }
@@ -559,5 +694,62 @@ mod tests {
         let _ = FreyaStyle::crd();
         let _ = FreyaDiffusionWorker::crd();
         let _ = FreyaModelAsset::crd();
+    }
+
+    #[test]
+    fn studio_ha_defaults() {
+        let spec: FreyaStudioSpec = serde_json::from_value(serde_json::json!({
+            "openRouter": { "secretRef": { "name": "or" } }
+        }))
+        .expect("deserialize");
+        assert_eq!(spec.replicas, 2);
+        assert_eq!(spec.resolved_api_replicas(), 2);
+        assert_eq!(spec.resolved_ui_replicas(), 2);
+        assert_eq!(spec.resolved_mcp_replicas(), 2);
+        assert_eq!(spec.gallery_access_mode(), "ReadWriteMany");
+        assert_eq!(spec.pod_disruption_budget.min_available, 1);
+        assert!(spec.requires_shared_gallery());
+    }
+
+    #[test]
+    fn studio_per_component_override() {
+        let spec: FreyaStudioSpec = serde_json::from_value(serde_json::json!({
+            "openRouter": { "secretRef": { "name": "or" } },
+            "replicas": 2,
+            "apiReplicas": 3,
+            "uiReplicas": 1
+        }))
+        .expect("deserialize");
+        assert_eq!(spec.resolved_api_replicas(), 3);
+        assert_eq!(spec.resolved_ui_replicas(), 1);
+        assert_eq!(spec.resolved_mcp_replicas(), 2);
+    }
+
+    #[test]
+    fn rwo_single_api_skips_shared_gallery_requirement() {
+        let spec: FreyaStudioSpec = serde_json::from_value(serde_json::json!({
+            "openRouter": { "secretRef": { "name": "or" } },
+            "apiReplicas": 1,
+            "uiReplicas": 2,
+            "mcpReplicas": 2,
+            "storage": { "galleryAccessMode": "ReadWriteOnce" }
+        }))
+        .expect("deserialize");
+        assert!(!spec.requires_shared_gallery());
+        assert_eq!(spec.gallery_access_mode(), "ReadWriteOnce");
+    }
+
+    #[test]
+    fn hpa_max_requires_shared_gallery() {
+        let spec: FreyaStudioSpec = serde_json::from_value(serde_json::json!({
+            "openRouter": { "secretRef": { "name": "or" } },
+            "apiReplicas": 1,
+            "autoscaling": {
+                "api": { "enabled": true, "minReplicas": 1, "maxReplicas": 4 }
+            }
+        }))
+        .expect("deserialize");
+        assert_eq!(spec.api_scale_ceiling(), 4);
+        assert!(spec.requires_shared_gallery());
     }
 }

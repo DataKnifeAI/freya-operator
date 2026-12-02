@@ -358,6 +358,14 @@ spec:
                 description: Secret holding the machine API bearer (`token` key).
                 nullable: true
                 type: string
+              galleryAccessMode:
+                description: Live gallery PVC access mode (immutable once created).
+                nullable: true
+                type: string
+              galleryMigrateMessage:
+                description: Set when desired `spec.storage.galleryAccessMode` differs from the live PVC (e.g. migrate RWO → RWX before api HA). Cleared when they match.
+                nullable: true
+                type: string
               mcpEndpoint:
                 description: In-cluster MCP Streamable HTTP base, e.g. `http://freya-mcp.freya.svc:8090/mcp`.
                 nullable: true

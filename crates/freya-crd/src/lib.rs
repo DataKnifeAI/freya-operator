@@ -340,17 +340,29 @@ impl FreyaStudioSpec {
         }
     }
 
-    pub fn requires_shared_gallery(&self) -> bool {
-        let api = if self.autoscaling.api.enabled {
-            self.autoscaling
+    /// Upper bound of api pod count the operator may schedule (HPA max when enabled).
+    pub fn api_scale_ceiling(&self) -> i32 {
+        let fixed = self.resolved_api_replicas();
+        if self.autoscaling.api.enabled {
+            let min = self
+                .autoscaling
                 .api
                 .min_replicas
-                .unwrap_or_else(|| self.resolved_api_replicas())
-                .max(1)
+                .unwrap_or(fixed)
+                .max(1);
+            self.autoscaling
+                .api
+                .max_replicas
+                .unwrap_or_else(|| (min * 2).max(min + 2))
+                .max(min)
         } else {
-            self.resolved_api_replicas()
-        };
-        api > 1
+            fixed
+        }
+    }
+
+    /// True when more than one api pod may run — gallery must be shareable (RWX).
+    pub fn requires_shared_gallery(&self) -> bool {
+        self.api_scale_ceiling() > 1
     }
 }
 
@@ -401,6 +413,13 @@ pub struct FreyaStudioStatus {
     /// Secret holding the machine API bearer (`token` key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token_secret_name: Option<String>,
+    /// Live gallery PVC access mode (immutable once created).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_access_mode: Option<String>,
+    /// Set when desired `spec.storage.galleryAccessMode` differs from the live PVC
+    /// (e.g. migrate RWO → RWX before api HA). Cleared when they match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery_migrate_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
 }
@@ -718,5 +737,19 @@ mod tests {
         .expect("deserialize");
         assert!(!spec.requires_shared_gallery());
         assert_eq!(spec.gallery_access_mode(), "ReadWriteOnce");
+    }
+
+    #[test]
+    fn hpa_max_requires_shared_gallery() {
+        let spec: FreyaStudioSpec = serde_json::from_value(serde_json::json!({
+            "openRouter": { "secretRef": { "name": "or" } },
+            "apiReplicas": 1,
+            "autoscaling": {
+                "api": { "enabled": true, "minReplicas": 1, "maxReplicas": 4 }
+            }
+        }))
+        .expect("deserialize");
+        assert_eq!(spec.api_scale_ceiling(), 4);
+        assert!(spec.requires_shared_gallery());
     }
 }

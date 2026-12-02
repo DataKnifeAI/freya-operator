@@ -2,11 +2,24 @@
 # Build: docker build -t freya-operator:local .
 #
 # Distroless nonroot (UID 65532) — matches monorepo operator stage.
+# cargo-chef: cook workspace deps when Cargo.lock unchanged.
+# Stay on rust:1.88 — do not COPY rust-toolchain.toml (stable+components)
+# into planner/builder or rustup re-downloads on every crates change.
 # Do NOT add a `# syntax=docker/dockerfile:…` line (GitLab rootless buildkit).
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.88-bookworm AS chef
 WORKDIR /src
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+RUN cargo install cargo-chef --locked --version 0.1.72
+
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release -p freya-operator
 

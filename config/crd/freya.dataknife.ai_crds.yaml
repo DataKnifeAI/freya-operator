@@ -51,6 +51,11 @@ spec:
                     nullable: true
                     type: string
                 type: object
+              apiReplicas:
+                description: API Deployment replicas. Omit to fall back to `replicas`.
+                format: int32
+                nullable: true
+                type: integer
               apiTokenSecretRef:
                 description: Secret holding `FREYA_API_TOKEN` for the API (machine bearer for MCP/worker/UI after login). When unset and `generateAdminSecrets` is true, the operator creates `{name}-api-token`.
                 nullable: true
@@ -62,6 +67,89 @@ spec:
                     type: string
                 required:
                 - name
+                type: object
+              autoscaling:
+                default:
+                  api:
+                    enabled: false
+                  mcp:
+                    enabled: false
+                  ui:
+                    enabled: false
+                description: Operator-owned HorizontalPodAutoscalers for api / ui / mcp.
+                properties:
+                  api:
+                    default:
+                      enabled: false
+                    description: Per-component HorizontalPodAutoscaler owned by the operator.
+                    properties:
+                      enabled:
+                        default: false
+                        type: boolean
+                      maxReplicas:
+                        description: Defaults to `max(minReplicas * 2, minReplicas + 2)` when unset.
+                        format: int32
+                        nullable: true
+                        type: integer
+                      minReplicas:
+                        description: Defaults to the component’s resolved replica count when unset.
+                        format: int32
+                        nullable: true
+                        type: integer
+                      targetCpuUtilizationPercentage:
+                        description: Target average CPU utilization (%). Default 70.
+                        format: int32
+                        nullable: true
+                        type: integer
+                    type: object
+                  mcp:
+                    default:
+                      enabled: false
+                    description: Per-component HorizontalPodAutoscaler owned by the operator.
+                    properties:
+                      enabled:
+                        default: false
+                        type: boolean
+                      maxReplicas:
+                        description: Defaults to `max(minReplicas * 2, minReplicas + 2)` when unset.
+                        format: int32
+                        nullable: true
+                        type: integer
+                      minReplicas:
+                        description: Defaults to the component’s resolved replica count when unset.
+                        format: int32
+                        nullable: true
+                        type: integer
+                      targetCpuUtilizationPercentage:
+                        description: Target average CPU utilization (%). Default 70.
+                        format: int32
+                        nullable: true
+                        type: integer
+                    type: object
+                  ui:
+                    default:
+                      enabled: false
+                    description: Per-component HorizontalPodAutoscaler owned by the operator.
+                    properties:
+                      enabled:
+                        default: false
+                        type: boolean
+                      maxReplicas:
+                        description: Defaults to `max(minReplicas * 2, minReplicas + 2)` when unset.
+                        format: int32
+                        nullable: true
+                        type: integer
+                      minReplicas:
+                        description: Defaults to the component’s resolved replica count when unset.
+                        format: int32
+                        nullable: true
+                        type: integer
+                      targetCpuUtilizationPercentage:
+                        description: Target average CPU utilization (%). Default 70.
+                        format: int32
+                        nullable: true
+                        type: integer
+                    type: object
                 type: object
               chatBackend:
                 default:
@@ -156,6 +244,11 @@ spec:
                     nullable: true
                     type: string
                 type: object
+              mcpReplicas:
+                description: MCP Deployment replicas (when `mcpEnabled`). Omit to fall back to `replicas`.
+                format: int32
+                nullable: true
+                type: integer
               openRouter:
                 default:
                   baseUrl: https://openrouter.ai/api/v1
@@ -195,14 +288,31 @@ spec:
                 required:
                 - secretRef
                 type: object
+              podDisruptionBudget:
+                default:
+                  minAvailable: 1
+                description: PDB knobs. Budgets are auto-enabled when a component’s desired replicas ≥ 2.
+                properties:
+                  minAvailable:
+                    default: 1
+                    description: Minimum available pods during voluntary disruption. Default 1.
+                    format: int32
+                    type: integer
+                type: object
               replicas:
-                default: 1
+                default: 2
+                description: Legacy shared replica count. Used when a per-component field is omitted. Default 2 (HA).
                 format: int32
                 type: integer
               storage:
                 default:
+                  galleryAccessMode: ReadWriteMany
                   gallerySize: 20Gi
                 properties:
+                  galleryAccessMode:
+                    default: ReadWriteMany
+                    description: PVC access mode for the gallery volume. Default `ReadWriteMany` so api can scale. Existing RWO claims cannot change mode in place — replace/migrate the PVC first.
+                    type: string
                   gallerySize:
                     default: 20Gi
                     type: string
@@ -224,6 +334,11 @@ spec:
                     nullable: true
                     type: string
                 type: object
+              uiReplicas:
+                description: UI Deployment replicas. Omit to fall back to `replicas`.
+                format: int32
+                nullable: true
+                type: integer
             type: object
           status:
             nullable: true

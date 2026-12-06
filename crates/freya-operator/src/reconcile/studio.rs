@@ -5,9 +5,7 @@ use crate::reconcile::{
     LABEL_MANAGED, LABEL_NAME, MANAGED_BY,
 };
 use crate::Ctx;
-use freya_crd::{
-    ComponentAutoscalingSpec, FreyaDiffusionWorker, FreyaStudio, WorkerPlacement,
-};
+use freya_crd::{ComponentAutoscalingSpec, FreyaDiffusionWorker, FreyaStudio, WorkerPlacement};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::autoscaling::v2::{
     CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, MetricSpec,
@@ -1009,11 +1007,7 @@ async fn ensure_ingress(
 
 /// HPA handoff: keep Deployment replicas at min until the HPA object exists, then omit
 /// so the scale subresource stays HPA-owned (avoids SSA dropping replicas to default 1).
-fn deployment_replicas(
-    fixed: i32,
-    hpa: &ComponentAutoscalingSpec,
-    hpa_ready: bool,
-) -> Option<i32> {
+fn deployment_replicas(fixed: i32, hpa: &ComponentAutoscalingSpec, hpa_ready: bool) -> Option<i32> {
     if hpa.enabled {
         if hpa_ready {
             None

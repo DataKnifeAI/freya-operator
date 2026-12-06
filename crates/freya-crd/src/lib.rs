@@ -344,12 +344,7 @@ impl FreyaStudioSpec {
     pub fn api_scale_ceiling(&self) -> i32 {
         let fixed = self.resolved_api_replicas();
         if self.autoscaling.api.enabled {
-            let min = self
-                .autoscaling
-                .api
-                .min_replicas
-                .unwrap_or(fixed)
-                .max(1);
+            let min = self.autoscaling.api.min_replicas.unwrap_or(fixed).max(1);
             self.autoscaling
                 .api
                 .max_replicas

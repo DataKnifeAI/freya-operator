@@ -4,7 +4,7 @@
 
 **Freya Kubernetes operator** — CRDs and controllers for [DataKnifeAI](https://dataknife.ai) Freya Studio and diffusion workers. Reconciles `FreyaStudio`, `FreyaDiffusionWorker`, and `FreyaModelAsset` into Deployments, Services, Ingress, Secrets, and related objects. This repo builds Harbor image **`library/freya-operator`**.
 
-Meta compose/pins and the FOO-48 compat/channel manifest stay in [freya](https://github.com/DataKnifeAI/freya). Component images live in their own repos; the operator **pins** them via CR fields (and built-in defaults).
+Meta compose/pins, stack docs, and the FOO-48 compat/channel scaffold live in [freya-web](https://github.com/DataKnifeAI/freya-web) (`deploy/compose/`, `docs/stack/`, `channels/`). Component images live in their own repos; the operator **pins** them via CR fields (and built-in defaults).
 
 ## What it is
 
@@ -26,7 +26,7 @@ Studio and worker specs take explicit image refs. When omitted, the operator def
 
 Sister product repos: [freya-api](https://github.com/DataKnifeAI/freya-api), [freya-web](https://github.com/DataKnifeAI/freya-web), [freya-mcp](https://github.com/DataKnifeAI/freya-mcp), [freya-worker](https://github.com/DataKnifeAI/freya-worker).
 
-Compat: pin per-component tags in CRs; treat as **^0.1** aligned until the FOO-48 matrix is published from meta.
+Compat: pin per-component tags in CRs; treat as **^0.1** aligned until the FOO-48 matrix is published from [freya-web `channels/`](https://github.com/DataKnifeAI/freya-web/tree/main/channels).
 
 ## Install / run
 

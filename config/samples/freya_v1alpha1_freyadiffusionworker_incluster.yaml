@@ -1,5 +1,5 @@
 # Optional alternate — only when the cluster itself has nvidia.com/gpu.
-# Recommended default is *_external.yaml (local GPU host via URL). See docs/ARCHITECTURE.md.
+# Recommended default is *_external.yaml (local GPU host via URL). See https://github.com/DataKnifeAI/freya-web/blob/main/docs/stack/ARCHITECTURE.md.
 apiVersion: freya.dataknife.ai/v1alpha1
 kind: FreyaDiffusionWorker
 metadata:

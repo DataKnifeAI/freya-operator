@@ -1,6 +1,6 @@
 # freya-operator — Harbor publish + semver release + selective operator Deployment deploy
 #
-# Source: GitHub DataKnifeAI/freya-operator → mirror → gitlab.com/dk-raas/dkai/tools/freya-operator
+# Source: GitHub DataKnifeAI/freya-operator → mirror → gitlab.com/dk-raas/dkai/freya/freya-operator
 # Does NOT retag/deploy Studio or worker images — operator only.
 # Group CI vars (dk-raas/dkai): HARBOR_*, PRD_APPS_KUBECONFIG, FACELESS_CONFIG
 
